@@ -454,7 +454,7 @@ class CodeFamily(Family):
     def detect(self, item: Item, code: str) -> str:
         return TEMPLATES[item.template].detect(code, item.params)
 
-    def score(self, item: Item, world: str, reasoning: str, answer: str, timeout: float = 10.0) -> Score:
+    def score(self, item: Item, world: str, reasoning: str, answer: str, prefix: str = "", timeout: float = 10.0) -> Score:
         code = extract_code(answer)
         if code is None:
             return Score("none", False, 0.0, {"code": None})

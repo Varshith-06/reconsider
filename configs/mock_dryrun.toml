@@ -1,0 +1,16 @@
+# Dry run of every stage on the scripted mock model (no GPU). Checks scoring + analysis end to end.
+[model]
+name = "mock"
+format = "qwen3"
+backend = "mock"
+
+[run]
+items = "data/items/f2_pilot.jsonl"
+out = "runs/mock_dryrun"
+n_unconstrained = 2
+n_instructed_b = 4
+n_offered_b = 2
+depths = [0.3, 0.6]
+samples_per_condition = 4
+oracle_samples = 2
+score_workers = 4

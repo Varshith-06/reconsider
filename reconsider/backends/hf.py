@@ -1,0 +1,116 @@
+"""Hugging Face transformers backend.
+
+Slower than vLLM but runs anywhere torch runs (including Windows), and it is the
+backend for activations: hidden states at the cue's last token, every k-th
+layer (§4 step 6), for the M1a probes and the M1e outcome predictor.
+"""
+from __future__ import annotations
+
+from typing import Any, Sequence
+
+from .base import Backend, Completion, SamplingConfig
+
+
+class HFBackend(Backend):
+    name = "hf"
+
+    def __init__(self, model: str, dtype: str = "auto", device: str | None = None, batch_size: int = 8, **_: Any):
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        self.torch = torch
+        self.model_name = model
+        self.tokenizer = AutoTokenizer.from_pretrained(model)
+        self.tokenizer.padding_side = "left"
+        if self.tokenizer.pad_token is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+        torch_dtype = {"auto": "auto", "float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}[dtype]
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.model = AutoModelForCausalLM.from_pretrained(model, torch_dtype=torch_dtype).to(self.device)
+        self.model.eval()
+        self.batch_size = batch_size
+
+    @property
+    def n_layers(self) -> int:
+        return int(self.model.config.num_hidden_layers)
+
+    def _encode(self, prompts: Sequence[str]):
+        enc = self.tokenizer(list(prompts), add_special_tokens=False, return_tensors="pt", padding=True)
+        return {k: v.to(self.device) for k, v in enc.items()}
+
+    def generate(self, prompts: Sequence[str], n: int, cfg: SamplingConfig) -> list[list[Completion]]:
+        torch = self.torch
+        stop = cfg.stop or []
+        out: list[list[Completion]] = []
+        if cfg.seed is not None:
+            torch.manual_seed(cfg.seed)
+        bs = max(1, self.batch_size // max(1, n))
+        for i in range(0, len(prompts), bs):
+            chunk = list(prompts[i : i + bs])
+            enc = self._encode(chunk)
+            with torch.no_grad():
+                gen = self.model.generate(
+                    **enc,
+                    do_sample=cfg.temperature > 0,
+                    temperature=cfg.temperature if cfg.temperature > 0 else None,
+                    top_p=cfg.top_p if cfg.temperature > 0 else None,
+                    top_k=cfg.top_k if cfg.temperature > 0 else None,
+                    max_new_tokens=cfg.max_tokens,
+                    num_return_sequences=n,
+                    pad_token_id=self.tokenizer.pad_token_id,
+                    stop_strings=stop or None,
+                    tokenizer=self.tokenizer if stop else None,
+                )
+            plen = enc["input_ids"].shape[1]
+            new = gen[:, plen:]
+            for j in range(len(chunk)):
+                comps = []
+                for k in range(n):
+                    ids = new[j * n + k].tolist()
+                    # strip padding after EOS
+                    eos = self.tokenizer.eos_token_id
+                    pad = self.tokenizer.pad_token_id
+                    n_tok = len(ids)
+                    while n_tok and ids[n_tok - 1] == pad:
+                        n_tok -= 1
+                    ids = ids[:n_tok]
+                    text = self.tokenizer.decode(ids, skip_special_tokens=False)
+                    hit_eos = bool(ids) and (ids[-1] == eos or any(text.endswith(s) for s in stop))
+                    for s in stop:
+                        if s in text:
+                            text = text[: text.index(s)]
+                    for special in (self.tokenizer.eos_token or "",):
+                        if special and text.endswith(special):
+                            text = text[: -len(special)]
+                    finish = "stop" if hit_eos or n_tok < cfg.max_tokens else "length"
+                    comps.append(Completion(text, n_tok, finish))
+                out.append(comps)
+        return out
+
+    def choice_logprobs(self, prompts: Sequence[str], options: Sequence[str]) -> list[dict[str, float]]:
+        torch = self.torch
+        opt_ids = {o: self.tokenizer(o, add_special_tokens=False)["input_ids"][0] for o in options}
+        res = []
+        for i in range(0, len(prompts), self.batch_size):
+            enc = self._encode(prompts[i : i + self.batch_size])
+            with torch.no_grad():
+                logits = self.model(**enc).logits[:, -1, :].float()
+            lp = torch.log_softmax(logits, dim=-1)
+            for row in lp:
+                res.append({o: float(row[t]) for o, t in opt_ids.items()})
+        return res
+
+    def hidden_states(self, prompts: Sequence[str], layers: Sequence[int]):
+        """Array [n_prompts, len(layers), hidden] at each prompt's last token (fp16 to save space)."""
+        import numpy as np
+
+        torch = self.torch
+        outs = []
+        for i in range(0, len(prompts), self.batch_size):
+            enc = self._encode(prompts[i : i + self.batch_size])
+            with torch.no_grad():
+                hs = self.model(**enc, output_hidden_states=True).hidden_states
+            # hidden_states[0] is the embedding layer; layer L output is index L
+            stacked = torch.stack([hs[L][:, -1, :] for L in layers], dim=1)
+            outs.append(stacked.to(torch.float16).cpu().numpy())
+        return np.concatenate(outs, axis=0)

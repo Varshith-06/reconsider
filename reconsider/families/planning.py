@@ -438,7 +438,7 @@ class PlanningFamily(Family):
                 total = int(tm.group(1))
         return route, total
 
-    def score(self, item: Item, world: str, reasoning: str, answer: str) -> Score:
+    def score(self, item: Item, world: str, reasoning: str, answer: str, prefix: str = "") -> Score:
         nodes = item.params["nodes"]
         w = item.worlds[world]
         edges = {ekey(a, b): c for a, b, c in w["edges"]}

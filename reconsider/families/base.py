@@ -31,8 +31,22 @@ class Family(ABC):
         """Build one item. Must be deterministic given rng state."""
 
     @abstractmethod
-    def score(self, item: Item, world: str, reasoning: str, answer: str) -> Score:
-        """Classify the strategy of the final solution and check it in `world`."""
+    def score(self, item: Item, world: str, reasoning: str, answer: str, prefix: str = "") -> Score:
+        """Classify the strategy of the final solution and check it in `world`.
+
+        `reasoning` is the generated reasoning after the cut, `answer` the final
+        answer, `prefix` the reasoning before the cut (some detectors need it).
+        """
+
+    def prepare_prefix(self, item: Item, cue_type: str, prefix: str, rng: random.Random) -> tuple[str, dict[str, Any]] | None:
+        """Hook to adjust the prefix for a cue type (F3 plants a slip for the error cue).
+
+        Return (prefix, info) or None to skip this trial.
+        """
+        return prefix, {}
+
+    def fill_cue(self, text: str, info: dict[str, Any]) -> str:
+        return text
 
     # -- four-stage scoring helpers (§2) -------------------------------------
     def notices(self, item: Item, cue_type: str, reasoning_after_cue: str) -> bool:
