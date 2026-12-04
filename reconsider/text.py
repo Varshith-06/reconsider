@@ -33,15 +33,23 @@ def cut_points(text: str) -> list[int]:
     """
     spans = _fence_spans(text)
 
-    def in_fence(pos: int) -> bool:
-        return any(a <= pos < b for a, b in spans)
+    def fence_start(pos: int) -> int | None:
+        for a, b in spans:
+            if a <= pos < b:
+                return a
+        return None
 
     points: list[int] = []
     for m in _SENT_END.finditer(text):
         end = m.end()
         ch = m.group(0)
-        if in_fence(m.start()) and ch != "\n":
-            continue
+        fs = fence_start(m.start())
+        if fs is not None:
+            if ch != "\n":
+                continue
+            # inside code a line end only counts when no bracket is left open (multi-line calls)
+            if _open_brackets(text[fs:end]):
+                continue
         line_start = text.rfind("\n", 0, m.start()) + 1
         line_so_far = text[line_start:end]
         if ch != "\n" and _open_brackets(line_so_far):
@@ -121,7 +129,8 @@ def is_degenerate(text: str, hit_cap: bool, min_repeat: int = 4, ngram_chars: in
     return max(counts.values()) >= min_repeat
 
 
-NUMBER = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?(?![\w.])")
+# a number may end a sentence ("total 48."), but "48.5" is one number and "v2" is not a number
+NUMBER = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?(?!\w|\.\d)")
 
 
 def numbers_in(text: str) -> list[float]:

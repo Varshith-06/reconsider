@@ -105,13 +105,13 @@ def read_state(name: str) -> dict:
     return json.loads(p.read_text()) if p.exists() else {}
 
 
-def write_state(name: str, **upd) -> dict:
+def write_state(job: str, **upd) -> dict:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    st = read_state(name)
+    st = read_state(job)
     st.update(upd)
-    tmp = state_path(name).with_suffix(".tmp")
+    tmp = state_path(job).with_suffix(".tmp")
     tmp.write_text(json.dumps(st, indent=2))
-    tmp.replace(state_path(name))
+    tmp.replace(state_path(job))
     return st
 
 
@@ -125,7 +125,7 @@ def log_line(name: str, msg: str) -> None:
 # supervisor
 # ---------------------------------------------------------------------------
 def supervise(name: str, cmd: list[str], heartbeat: str | None, stall_minutes: float, poll: float,
-              max_restarts: int, cwd: Path) -> int:
+              max_restarts: int, cwd: Path, backoff: float = 30.0) -> int:
     st = read_state(name)
     if st.get("status") == "finished" and st.get("cmd") == cmd:
         log_line(name, "job already finished; nothing to do")
@@ -138,7 +138,6 @@ def supervise(name: str, cmd: list[str], heartbeat: str | None, stall_minutes: f
     hb = Path(heartbeat) if heartbeat else None
     if hb and not hb.is_absolute():
         hb = cwd / hb
-    backoff = 30.0
 
     # adopt a child left running by a previous supervisor (it was killed, the job was not)
     old_child = st.get("child_pid")
@@ -257,6 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--stall-minutes", type=float, default=30)
     r.add_argument("--poll", type=float, default=60)
     r.add_argument("--max-restarts", type=int, default=20)
+    r.add_argument("--backoff", type=float, default=30, help="seconds before the first restart (doubles, max 600)")
     r.add_argument("--detach", action="store_true", help="start the supervisor in the background and return")
     r.add_argument("command", nargs=argparse.REMAINDER)
     sub.add_parser("guardian", help="relaunch dead supervisors (run every few minutes)")
@@ -275,14 +275,15 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("give the command after --")
     if a.detach:
         args = [sys.executable, "-m", "reconsider.supervise", "run", "--name", a.name, "--poll", str(a.poll),
-                "--stall-minutes", str(a.stall_minutes), "--max-restarts", str(a.max_restarts)]
+                "--stall-minutes", str(a.stall_minutes), "--max-restarts", str(a.max_restarts),
+                "--backoff", str(a.backoff)]
         if a.heartbeat:
             args += ["--heartbeat", a.heartbeat]
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         p = spawn(args + ["--", *cmd], STATE_DIR / f"{a.name}.supervisor.log", Path.cwd(), detached=True)
         print(f"supervisor started (pid {p.pid}); state: {state_path(a.name)}")
         return 0
-    return supervise(a.name, cmd, a.heartbeat, a.stall_minutes, a.poll, a.max_restarts, Path.cwd())
+    return supervise(a.name, cmd, a.heartbeat, a.stall_minutes, a.poll, a.max_restarts, Path.cwd(), a.backoff)
 
 
 if __name__ == "__main__":

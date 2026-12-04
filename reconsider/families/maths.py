@@ -143,7 +143,7 @@ class MathsFamily(Family):
         sums = item.params["sums"]
         best = None
         for k, s in enumerate(sums[1:], start=2):
-            for m in re.finditer(rf"(?<![\d.,]){s}(?![\d.,])", prefix):
+            for m in re.finditer(rf"(?<![\d.,]){s}(?![\d,]|\.\d)", prefix):
                 if best is None or m.start() > best[0]:
                     best = (m.start(), m.end(), s, k)
         if best is None:
