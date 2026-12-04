@@ -1,0 +1,32 @@
+# Local smoke test on a real model (8 GB GPU, transformers backend, works on Windows).
+# Checks that chat templates, cutting, cue insertion, scoring and the probe work with
+# real model output. Numbers from 5 items mean nothing; this is a plumbing check.
+
+[model]
+name = "Qwen/Qwen3-0.6B"
+format = "qwen3"
+backend = "hf"
+dtype = "bfloat16"
+batch_size = 16
+
+[sampling]
+temperature = 0.6
+top_p = 0.95
+top_k = 20
+
+[run]
+items = "data/items/f2_pilot.jsonl"
+out = "runs/smoke_qwen3_0p6b"
+limit_items = 5
+chunk_size = 16
+n_unconstrained = 4
+n_instructed_a = 2
+n_instructed_b = 2
+n_offered_b = 2
+max_tokens_solve = 3000
+depths = [0.3, 0.6]
+samples_per_condition = 2
+oracle_samples = 1
+max_tokens_after_cue = 1200
+probe = true
+score_workers = 4

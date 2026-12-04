@@ -80,6 +80,10 @@ def kill_tree(proc: subprocess.Popen) -> None:
 
 
 def spawn(cmd: list[str], log_path: Path, cwd: Path, detached: bool = False) -> subprocess.Popen:
+    cmd = list(cmd)
+    # Windows does not resolve a relative program path against `cwd`; do it here
+    if ("/" in cmd[0] or "\\" in cmd[0]) and not Path(cmd[0]).is_absolute():
+        cmd[0] = str((Path(cwd) / cmd[0]).resolve())
     log = open(log_path, "ab", buffering=0)
     kw: dict = {"cwd": str(cwd), "stdout": log, "stderr": subprocess.STDOUT, "stdin": subprocess.DEVNULL}
     env = dict(os.environ, PYTHONUNBUFFERED="1")
@@ -149,8 +153,19 @@ def supervise(name: str, cmd: list[str], heartbeat: str | None, stall_minutes: f
             old_child = None
         else:
             log_line(name, f"starting (restart #{restarts}): {' '.join(cmd)}")
-            child = spawn(cmd, log_path, cwd)
-            child_pid = child.pid
+            try:
+                child = spawn(cmd, log_path, cwd)
+                child_pid = child.pid
+            except OSError as e:  # could not even start: count it as a failed attempt
+                log_line(name, f"could not start the job: {e!r}")
+                restarts += 1
+                write_state(name, restarts=restarts, last_exit="spawn_failed", child_pid=None)
+                if restarts > max_restarts:
+                    write_state(name, status="gave_up")
+                    return 1
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 600)
+                continue
         started = time.time()
         write_state(name, child_pid=child_pid, child_started=started, last_check=time.time())
         while True:

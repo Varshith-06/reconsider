@@ -1,0 +1,45 @@
+# Phase 1 pilot (roadmap §11, weeks 3-4): F2 planning, 100 items, E0 + E1 with
+# none / neutral / worse / error / decoy cues at depths 30% and 60%.
+# Copy this file for 4B and 8B (only [model].name and [run].out change).
+#
+# Kaggle 2xT4: T4 has no bfloat16, so dtype = "float16". 1.7B and 4B fit one T4;
+# for 8B set tensor_parallel_size = 2.
+
+[model]
+name = "Qwen/Qwen3-4B"
+format = "qwen3"
+backend = "vllm"
+dtype = "float16"
+max_model_len = 8192
+gpu_memory_utilization = 0.90
+tensor_parallel_size = 1
+
+[sampling]
+# Qwen3 thinking-mode recommended settings
+temperature = 0.6
+top_p = 0.95
+top_k = 20
+
+[run]
+items = "data/items/f2_pilot.jsonl"
+out = "runs/pilot_qwen3_4b"
+seed = 0
+chunk_size = 512
+n_unconstrained = 8
+n_instructed_a = 4
+n_instructed_b = 4
+n_offered_b = 4
+max_tokens_solve = 6000
+prefixes_per_item = 1
+depths = [0.3, 0.6]
+cue_types = ["none", "neutral", "worse", "error", "decoy"]
+oracle = true
+oracle_samples = 2
+position = "default"        # F2 default: observation inside the reasoning
+paraphrases = "rotate"
+samples_per_condition = 4
+max_tokens_after_cue = 1500
+probe = true
+probe_cues = ["none", "worse", "error", "decoy"]
+cost_estimates = false
+score_workers = 4
