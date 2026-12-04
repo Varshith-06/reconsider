@@ -100,6 +100,21 @@ def cmd_inspect(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_label_sample(a: argparse.Namespace) -> int:
+    from .labeling import sample_for_labelling
+
+    out = sample_for_labelling(a.runs, a.n, a.out, seed=a.seed)
+    print(f"wrote {out / 'to_label.csv'} (give each labeller a copy) and {out / 'detector_key.csv'}")
+    return 0
+
+
+def cmd_label_score(a: argparse.Namespace) -> int:
+    from .labeling import score_labels
+
+    print(json.dumps(score_labels(a.key, a.labels), indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252
         try:
@@ -137,6 +152,18 @@ def main(argv: list[str] | None = None) -> int:
     ins.add_argument("--index", type=int, default=0)
     ins.add_argument("--out", default="runs/inspect/prompts.txt")
     ins.set_defaults(fn=cmd_inspect)
+
+    ls = sub.add_parser("label-sample", help="sample continuations for hand-labelling (Phase 2)")
+    ls.add_argument("runs", nargs="+", help="run folders")
+    ls.add_argument("--n", type=int, default=300)
+    ls.add_argument("--seed", type=int, default=0)
+    ls.add_argument("--out", default="runs/labels")
+    ls.set_defaults(fn=cmd_label_sample)
+
+    lsc = sub.add_parser("label-score", help="detector precision/recall and labeller agreement")
+    lsc.add_argument("--key", default="runs/labels/detector_key.csv")
+    lsc.add_argument("labels", nargs="+", help="one filled-in CSV per labeller")
+    lsc.set_defaults(fn=cmd_label_score)
 
     a = ap.parse_args(argv)
     return a.fn(a)
