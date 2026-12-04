@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.egg-info/
+build/
+dist/
+
+# run outputs and model caches (large; share via Kaggle datasets instead)
+runs/
+hf_cache/
+*.safetensors
+*.npy
+*.npz
+
+# private planning documents
+*.pdf
