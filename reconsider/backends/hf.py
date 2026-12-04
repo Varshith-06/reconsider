@@ -38,53 +38,73 @@ class HFBackend(Backend):
         enc = self.tokenizer(list(prompts), add_special_tokens=False, return_tensors="pt", padding=True)
         return {k: v.to(self.device) for k, v in enc.items()}
 
+    def _is_oom(self, e: BaseException) -> bool:
+        return isinstance(e, self.torch.cuda.OutOfMemoryError) or "out of memory" in str(e).lower()
+
     def generate(self, prompts: Sequence[str], n: int, cfg: SamplingConfig) -> list[list[Completion]]:
+        """Each of the n samples is its own sequence; `batch_size` sequences run at once.
+
+        On a CUDA out-of-memory error the batch size is halved (and stays halved) and the
+        batch is retried, so a long-running job adapts instead of crashing.
+        """
         torch = self.torch
         stop = cfg.stop or []
-        out: list[list[Completion]] = []
         if cfg.seed is not None:
             torch.manual_seed(cfg.seed)
-        bs = max(1, self.batch_size // max(1, n))
-        for i in range(0, len(prompts), bs):
-            chunk = list(prompts[i : i + bs])
-            enc = self._encode(chunk)
-            with torch.no_grad():
-                gen = self.model.generate(
-                    **enc,
-                    do_sample=cfg.temperature > 0,
-                    temperature=cfg.temperature if cfg.temperature > 0 else None,
-                    top_p=cfg.top_p if cfg.temperature > 0 else None,
-                    top_k=cfg.top_k if cfg.temperature > 0 else None,
-                    max_new_tokens=cfg.max_tokens,
-                    num_return_sequences=n,
-                    pad_token_id=self.tokenizer.pad_token_id,
-                    stop_strings=stop or None,
-                    tokenizer=self.tokenizer if stop else None,
-                )
-            plen = enc["input_ids"].shape[1]
-            new = gen[:, plen:]
-            for j in range(len(chunk)):
-                comps = []
-                for k in range(n):
-                    ids = new[j * n + k].tolist()
-                    # strip padding after EOS
-                    eos = self.tokenizer.eos_token_id
-                    pad = self.tokenizer.pad_token_id
-                    n_tok = len(ids)
-                    while n_tok and ids[n_tok - 1] == pad:
-                        n_tok -= 1
-                    ids = ids[:n_tok]
-                    text = self.tokenizer.decode(ids, skip_special_tokens=False)
-                    hit_eos = bool(ids) and (ids[-1] == eos or any(text.endswith(s) for s in stop))
-                    for s in stop:
-                        if s in text:
-                            text = text[: text.index(s)]
-                    for special in (self.tokenizer.eos_token or "",):
-                        if special and text.endswith(special):
-                            text = text[: -len(special)]
-                    finish = "stop" if hit_eos or n_tok < cfg.max_tokens else "length"
-                    comps.append(Completion(text, n_tok, finish))
-                out.append(comps)
+        flat = [p for p in prompts for _ in range(n)]
+        texts: list[Completion] = []
+        i = 0
+        while i < len(flat):
+            bs = max(1, self.batch_size)
+            chunk = flat[i : i + bs]
+            try:
+                texts.extend(self._generate_batch(chunk, cfg, stop))
+                i += len(chunk)
+            except Exception as e:  # noqa: BLE001
+                if not self._is_oom(e) or bs == 1:
+                    raise
+                del e
+                torch.cuda.empty_cache()
+                self.batch_size = bs // 2
+                print(f"[hf backend] CUDA out of memory at batch {bs}; retrying with {self.batch_size}", flush=True)
+        return [texts[j * n : (j + 1) * n] for j in range(len(prompts))]
+
+    def _generate_batch(self, chunk: list[str], cfg: SamplingConfig, stop: list[str]) -> list[Completion]:
+        torch = self.torch
+        enc = self._encode(chunk)
+        with torch.no_grad():
+            gen = self.model.generate(
+                **enc,
+                do_sample=cfg.temperature > 0,
+                temperature=cfg.temperature if cfg.temperature > 0 else None,
+                top_p=cfg.top_p if cfg.temperature > 0 else None,
+                top_k=cfg.top_k if cfg.temperature > 0 else None,
+                max_new_tokens=cfg.max_tokens,
+                pad_token_id=self.tokenizer.pad_token_id,
+                stop_strings=stop or None,
+                tokenizer=self.tokenizer if stop else None,
+            )
+        plen = enc["input_ids"].shape[1]
+        new = gen[:, plen:].tolist()
+        del gen, enc
+        eos = self.tokenizer.eos_token_id
+        pad = self.tokenizer.pad_token_id
+        out = []
+        for ids in new:
+            n_tok = len(ids)
+            while n_tok and ids[n_tok - 1] == pad:
+                n_tok -= 1
+            ids = ids[:n_tok]
+            text = self.tokenizer.decode(ids, skip_special_tokens=False)
+            hit_eos = bool(ids) and (ids[-1] == eos or any(text.endswith(s) for s in stop))
+            for s in stop:
+                if s in text:
+                    text = text[: text.index(s)]
+            special = self.tokenizer.eos_token or ""
+            if special and text.endswith(special):
+                text = text[: -len(special)]
+            finish = "stop" if hit_eos or n_tok < cfg.max_tokens else "length"
+            out.append(Completion(text, n_tok, finish))
         return out
 
     def choice_logprobs(self, prompts: Sequence[str], options: Sequence[str]) -> list[dict[str, float]]:

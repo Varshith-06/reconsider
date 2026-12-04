@@ -7,7 +7,7 @@ name = "Qwen/Qwen3-0.6B"
 format = "qwen3"
 backend = "hf"
 dtype = "bfloat16"
-batch_size = 16
+batch_size = 8
 
 [sampling]
 temperature = 0.6
