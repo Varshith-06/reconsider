@@ -32,6 +32,16 @@ class Backend(ABC):
 
     name: str = "base"
     tokenizer: Any = None
+    # called as progress_cb(done, total) after each internal batch, so a slow generate() call
+    # still refreshes the run's heartbeat (the supervisor treats a stale heartbeat as a hang)
+    progress_cb: Any = None
+
+    def _progress(self, done: int, total: int) -> None:
+        if self.progress_cb is not None:
+            try:
+                self.progress_cb(done, total)
+            except Exception:  # noqa: BLE001  progress reporting must never break generation
+                pass
 
     @abstractmethod
     def generate(self, prompts: Sequence[str], n: int, cfg: SamplingConfig) -> list[list[Completion]]:

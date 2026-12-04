@@ -72,11 +72,16 @@ class Run:
                 kw.update(max_model_len=m.max_model_len, gpu_memory_utilization=m.gpu_memory_utilization,
                           tensor_parallel_size=m.tensor_parallel_size, quantization=m.quantization, seed=self.cfg.run.seed)
             elif m.backend == "hf":
-                kw.update(batch_size=m.batch_size)
+                kw.update(batch_size=m.batch_size, batch_state=str(self.out / "hf_batch_size.txt"))
             elif m.backend == "mock":
                 kw = {"items": self.items, "seed": self.cfg.run.seed}
             self._backend = make_backend(m.backend, **kw)
+            self._backend.progress_cb = self._batch_progress
         return self._backend
+
+    def _batch_progress(self, done: int, total: int) -> None:
+        stage, finished, all_ = getattr(self, "_current", ("?", 0, 0))
+        self.heartbeat(stage, finished, all_, batch=f"{done}/{total}")
 
     @property
     def pb(self) -> PromptBuilder:
@@ -129,6 +134,7 @@ class Run:
         total, finished = len(jobs), len(jobs) - len(todo)
         self.heartbeat(stage, finished, total)
         for chunk in _chunks(todo, self.cfg.run.chunk_size):
+            self._current = (stage, finished, total)
             t0 = time.time()
             outs = self.backend.generate([j["prompt"] for j in chunk], n, self.sampling(max_tokens, n_seed=finished, greedy=greedy))
             secs = time.time() - t0

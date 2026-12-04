@@ -7,7 +7,7 @@ name = "Qwen/Qwen3-0.6B"
 format = "qwen3"
 backend = "hf"
 dtype = "bfloat16"
-batch_size = 8
+batch_size = 4
 
 [sampling]
 temperature = 0.6
@@ -18,12 +18,12 @@ top_k = 20
 items = "data/items/f2_pilot.jsonl"
 out = "runs/smoke_qwen3_0p6b"
 limit_items = 5
-chunk_size = 16
+chunk_size = 8
 n_unconstrained = 4
 n_instructed_a = 2
 n_instructed_b = 2
 n_offered_b = 2
-max_tokens_solve = 3000
+max_tokens_solve = 2500
 depths = [0.3, 0.6]
 samples_per_condition = 2
 oracle_samples = 1

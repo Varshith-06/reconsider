@@ -14,7 +14,8 @@ from .base import Backend, Completion, SamplingConfig
 class HFBackend(Backend):
     name = "hf"
 
-    def __init__(self, model: str, dtype: str = "auto", device: str | None = None, batch_size: int = 8, **_: Any):
+    def __init__(self, model: str, dtype: str = "auto", device: str | None = None, batch_size: int = 8,
+                 batch_state: str | None = None, **_: Any):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -28,6 +29,16 @@ class HFBackend(Backend):
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.model = AutoModelForCausalLM.from_pretrained(model, dtype=torch_dtype).to(self.device)
         self.model.eval()
+        # a batch size learned from an earlier out-of-memory crash survives restarts
+        self.batch_state = batch_state
+        if batch_state:
+            import os
+
+            if os.path.exists(batch_state):
+                try:
+                    batch_size = min(batch_size, int(open(batch_state).read().strip()))
+                except ValueError:
+                    pass
         self.batch_size = batch_size
 
     @property
@@ -60,13 +71,20 @@ class HFBackend(Backend):
             try:
                 texts.extend(self._generate_batch(chunk, cfg, stop))
                 i += len(chunk)
+                self._progress(i, len(flat))
             except Exception as e:  # noqa: BLE001
                 if not self._is_oom(e) or bs == 1:
                     raise
                 del e
-                torch.cuda.empty_cache()
                 self.batch_size = bs // 2
+                if self.batch_state:
+                    with open(self.batch_state, "w") as f:
+                        f.write(str(self.batch_size))
                 print(f"[hf backend] CUDA out of memory at batch {bs}; retrying with {self.batch_size}", flush=True)
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:  # noqa: BLE001  the CUDA context can be unusable after an OOM;
+                    raise SystemExit(75)  # exit so the supervisor restarts us with the smaller batch
         return [texts[j * n : (j + 1) * n] for j in range(len(prompts))]
 
     def _generate_batch(self, chunk: list[str], cfg: SamplingConfig, stop: list[str]) -> list[Completion]:
