@@ -81,7 +81,10 @@ class Run:
 
     def _batch_progress(self, done: int, total: int) -> None:
         stage, finished, all_ = getattr(self, "_current", ("?", 0, 0))
-        self.heartbeat(stage, finished, all_, batch=f"{done}/{total}")
+        if done < 0:  # mid-batch tick from the backend
+            self.heartbeat(stage, finished, all_, batch_tokens_so_far=total)
+        else:
+            self.heartbeat(stage, finished, all_, batch=f"{done}/{total}")
 
     @property
     def pb(self) -> PromptBuilder:

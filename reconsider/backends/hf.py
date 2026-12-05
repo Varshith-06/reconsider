@@ -87,8 +87,34 @@ class HFBackend(Backend):
                     raise SystemExit(75)  # exit so the supervisor restarts us with the smaller batch
         return [texts[j * n : (j + 1) * n] for j in range(len(prompts))]
 
+    def _step_heartbeat(self):
+        """A stopping criterion that never stops: it refreshes the heartbeat every 60 s mid-batch,
+        so a long but healthy batch is not mistaken for a hang."""
+        import time
+
+        from transformers import StoppingCriteria
+
+        backend = self
+
+        class _Beat(StoppingCriteria):
+            def __init__(self):
+                self.last = time.time()
+                self.steps = 0
+
+            def __call__(self, input_ids, scores, **kw):
+                self.steps += 1
+                if time.time() - self.last > 60:
+                    self.last = time.time()
+                    backend._progress(-1, self.steps)  # -1: mid-batch, second value = tokens so far
+                return torch.zeros(input_ids.shape[0], dtype=torch.bool, device=input_ids.device)
+
+        torch = self.torch
+        return _Beat()
+
     def _generate_batch(self, chunk: list[str], cfg: SamplingConfig, stop: list[str]) -> list[Completion]:
         torch = self.torch
+        from transformers import StoppingCriteriaList
+
         enc = self._encode(chunk)
         with torch.no_grad():
             gen = self.model.generate(
@@ -101,6 +127,7 @@ class HFBackend(Backend):
                 pad_token_id=self.tokenizer.pad_token_id,
                 stop_strings=stop or None,
                 tokenizer=self.tokenizer if stop else None,
+                stopping_criteria=StoppingCriteriaList([self._step_heartbeat()]),
             )
         plen = enc["input_ids"].shape[1]
         new = gen[:, plen:].tolist()
