@@ -50,6 +50,7 @@ python -m reconsider.supervise run --detach --name pilot_1p7b \
     python -m reconsider run configs/pilot_qwen3_1p7b.toml
 
 python -m reconsider.supervise status
+python -m reconsider.supervise stop NAME        # stop for good (no restarts); resume later with run/queue
 ```
 
 The guardian relaunches a supervisor that died. On Windows, register it once with

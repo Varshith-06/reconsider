@@ -391,6 +391,27 @@ def guardian() -> int:
     return relaunched
 
 
+def stop(name: str) -> bool:
+    """Stop a job for good: mark it stopped (so the guardian leaves it alone), then kill the
+    supervisor before the job (so nothing restarts it). The job stays resumable."""
+    st = read_state(name)
+    if not st:
+        return False
+    write_state(name, status="stopped", stopped=time.time())
+    for pid in (st.get("supervisor_pid"), st.get("child_pid")):
+        if pid and pid_alive(pid):
+            if IS_WIN:
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+            else:
+                try:
+                    os.killpg(int(pid), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    os.kill(int(pid), signal.SIGKILL)
+    log_line(name, "stopped by request")
+    notify("reconsider: job stopped", name)
+    return True
+
+
 def status() -> None:
     if not STATE_DIR.exists():
         print("no supervised jobs")
@@ -440,6 +461,8 @@ def main(argv: list[str] | None = None) -> int:
     q.add_argument("--poll", type=float, default=60)
     q.add_argument("--max-restarts", type=int, default=0, help="0 = never give up")
     q.add_argument("command", nargs=argparse.REMAINDER)
+    sp = sub.add_parser("stop", help="stop a job and keep it from being restarted (resume later with run/queue)")
+    sp.add_argument("name")
     sub.add_parser("guardian", help="relaunch dead supervisors (run every few minutes)")
     sub.add_parser("status", help="show supervised jobs")
     a = ap.parse_args(argv)
@@ -451,6 +474,10 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "status":
         status()
         return 0
+    if a.cmd == "stop":
+        ok = stop(a.name)
+        print(f"stopped {a.name}" if ok else f"no job named {a.name}")
+        return 0 if ok else 1
     if a.cmd == "queue":
         cmd = a.command[1:] if a.command and a.command[0] == "--" else a.command
         if not cmd:
