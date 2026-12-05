@@ -354,7 +354,10 @@ class Run:
             ready = [r for r in rows_by_key.values() if len(r["p_switch_orders"]) == 2]
             for r in ready:
                 r["p_switch"] = sum(r["p_switch_orders"]) / 2
-                r["recognises"] = r["p_switch"] > 0.5
+                # a model that picks the same letter whatever the order has no preference;
+                # count recognition only when both orders favour switching
+                r["recognises"] = min(r["p_switch_orders"]) > 0.5
+                r["order_consistent"] = (min(r["p_switch_orders"]) > 0.5) or (max(r["p_switch_orders"]) < 0.5)
                 del rows_by_key[r["key"]]
             append_jsonl(self.out / "probe.jsonl", ready)
             self.heartbeat("probe", 0, 0)

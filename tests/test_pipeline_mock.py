@@ -48,3 +48,13 @@ def test_interruption_and_depth0(tmp_path):
     run_stages(cfg, ["collect", "trials"])
     rows = list(read_jsonl(tmp_path / "run" / "trials.jsonl"))
     assert {r["position"] for r in rows} == {"in_prompt", "interruption"}
+
+
+def test_g1_refuses_go_when_model_cannot_switch_or_too_few_items():
+    from reconsider.analysis import g1_decision
+
+    base = {"e0": {"share_B_executable": 0.9}, "delta_error_minus_worse": {"point": 0.0, "lo": 0.0, "hi": 0.0},
+            "calibration": {"0.0005": {"missed_switch_rate": 1.0}}, "n_items": 100}
+    assert g1_decision({**base, "oracle_switch_rate": 0.0})[0] == "FIX ITEMS / MODEL"
+    assert g1_decision({**base, "oracle_switch_rate": 0.9, "n_items": 5})[0] == "INCONCLUSIVE"
+    assert g1_decision({**base, "oracle_switch_rate": 0.9})[0] == "GO"

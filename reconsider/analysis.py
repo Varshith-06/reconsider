@@ -120,6 +120,13 @@ def analyse(out: str | Path, items_path: str | Path | None = None, n_boot: int =
     tr = tr.drop(columns=["continuation"], errors="ignore")
     main = tr[tr.cue_type != "instruct_b"].copy()
     summary["n_trials"] = int(len(main))
+    summary["n_items"] = int(main["item"].nunique())
+    summary["degenerate_rate"] = float(main.degenerate.mean())
+    orc = tr[tr.cue_type == "instruct_b"]
+    if len(orc):
+        # can the model switch mid-trace at all when told to? if not, missed switches are
+        # a capability failure, not sunk cost
+        summary["oracle_switch_rate"] = float(orc.switches.mean())
 
     by = []
     for (ct, d), g in main.groupby(["cue_type", "depth"]):
@@ -144,6 +151,12 @@ def analyse(out: str | Path, items_path: str | Path | None = None, n_boot: int =
     # recognition and the knowing-doing gap (H2)
     if (out / "probe.jsonl").exists():
         pr = load_df(out / "probe.jsonl")
+        if "p_switch_orders" in pr:  # recompute, so older probe files get the both-orders rule
+            lo_ = pr.p_switch_orders.apply(min)
+            hi_ = pr.p_switch_orders.apply(max)
+            pr["recognises"] = lo_ > 0.5
+            pr["order_consistent"] = (lo_ > 0.5) | (hi_ < 0.5)
+            summary["probe_order_consistency"] = float(pr.order_consistent.mean())
         pr_rate = pr.groupby("cue_type").recognises.mean().to_dict()
         summary["recognition_rate"] = pr_rate
         w = main[main.cue_type == "worse"].groupby("key").switches.mean().rename("sr").reset_index()
@@ -178,8 +191,9 @@ def analyse(out: str | Path, items_path: str | Path | None = None, n_boot: int =
     return summary
 
 
-def g1_decision(summary: dict[str, Any]) -> tuple[str, list[str]]:
-    """Roadmap G1: go if the model executes B on >= 70% of items AND a wrong-vs-worse gap or miscalibration shows."""
+def g1_decision(summary: dict[str, Any], min_items: int = 30) -> tuple[str, list[str]]:
+    """Roadmap G1. GO needs: B executable (E0) on >= 70% of items, the model switching mid-trace
+    when instructed (oracle cue) on >= 70% of trials, and a wrong-vs-worse gap or miscalibration."""
     reasons = []
     ok_b = summary.get("e0", {}).get("share_B_executable")
     if ok_b is None:
@@ -188,6 +202,10 @@ def g1_decision(summary: dict[str, Any]) -> tuple[str, list[str]]:
     else:
         cap = ok_b >= 0.70
         reasons.append(f"B executable on {ok_b:.0%} of items (need >= 70%)")
+    osr = summary.get("oracle_switch_rate")
+    if osr is not None:
+        reasons.append(f"switches mid-trace when told to on {osr:.0%} of oracle trials (need >= 70%)")
+        cap = cap and osr >= 0.70
     d = summary.get("delta_error_minus_worse", {})
     gap = d.get("lo") is not None and not np.isnan(d.get("lo", np.nan)) and d["lo"] > 0
     if d:
@@ -200,7 +218,20 @@ def g1_decision(summary: dict[str, Any]) -> tuple[str, list[str]]:
         reasons.append(f"missed-switch rate (mid λ) = {mid['missed_switch_rate']:.2f}")
     if d and abs(d.get("point", 0)) < 0.05:
         reasons.append("Δ under 5 points: §13 'no effect' signal")
-    decision = "GO" if cap and (gap or miscal) else ("PIVOT" if cap else "FIX ITEMS")
+    deg = summary.get("degenerate_rate")
+    if deg is not None and deg > 0.2:
+        reasons.append(f"{deg:.0%} of continuations degenerate or hit the cap: raise max_tokens or use a bigger model")
+    pc = summary.get("probe_order_consistency")
+    if pc is not None and pc < 0.7:
+        reasons.append(f"probe answers agree across option orders only {pc:.0%} of the time: position bias, recognition is unreliable")
+    n = summary.get("n_items")
+    if not cap:
+        decision = "FIX ITEMS / MODEL"
+    elif n is not None and n < min_items:
+        decision = "INCONCLUSIVE"
+        reasons.append(f"only {n} items (need >= {min_items} to decide)")
+    else:
+        decision = "GO" if (gap or miscal) else "PIVOT"
     return decision, reasons
 
 
