@@ -2,8 +2,8 @@
 # none / neutral / worse / error / decoy cues at depths 30% and 60%.
 # Copy this file for 4B and 8B (only [model].name and [run].out change).
 #
-# Kaggle 2xT4: T4 has no bfloat16, so dtype = "float16". 1.7B and 4B fit one T4;
-# for 8B set tensor_parallel_size = 2.
+# Kaggle 2xT4: T4 has no bfloat16, so dtype = "float16". 4B fits one T4 but leaves little
+# room for the KV cache, so split it over both T4s (tensor_parallel_size = 2) like 8B.
 
 [model]
 name = "Qwen/Qwen3-4B"
@@ -12,7 +12,7 @@ backend = "vllm"
 dtype = "float16"
 max_model_len = 8192
 gpu_memory_utilization = 0.90
-tensor_parallel_size = 1
+tensor_parallel_size = 2
 
 [sampling]
 # Qwen3 thinking-mode recommended settings

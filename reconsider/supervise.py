@@ -277,14 +277,23 @@ def supervise(name: str, cmd: list[str], heartbeat: str | None, stall_minutes: f
                 backoff = min(backoff * 2, 600)
                 continue
         started = time.time()
+        last_poll, woke_at = started, started
         write_state(name, child_pid=child_pid, child_started=started, last_check=time.time())
         while True:
             time.sleep(poll)
             if read_state(name).get("supervisor_pid") != os.getpid():
                 log_line(name, "another supervisor took over this job; exiting")
                 return 0
-            write_state(name, last_check=time.time())
-            _check_guardian(name, cwd)
+            now = time.time()
+            # after the machine sleeps, our own poll gap is long too; give the guardian a few
+            # ticks to run again before deciding it has stopped
+            if now - last_poll < 3 * poll:
+                if woke_at is None or now - woke_at > 2 * GUARDIAN_INTERVAL:
+                    _check_guardian(name, cwd)
+            else:
+                woke_at = now
+            last_poll = now
+            write_state(name, last_check=now)
             if child is not None:
                 rc = child.poll()
             else:
