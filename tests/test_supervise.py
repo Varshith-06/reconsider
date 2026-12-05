@@ -1,5 +1,7 @@
 """The supervisor restarts a crashing job and stops once it succeeds."""
 import json
+import os
+import time
 import sys
 
 from reconsider import supervise as sup
@@ -59,3 +61,19 @@ def test_guardian_relaunches_dead_supervisor(tmp_path, monkeypatch):
     sup.write_state("done", name="done", cmd=["x"], status="finished", supervisor_pid=999999)
     assert sup.guardian() == 1
     assert launched and launched[0][-3:] == ["python", "-c", "pass"]
+
+
+def test_queue_starts_next_job_only_when_idle(tmp_path, monkeypatch):
+    monkeypatch.setattr(sup, "STATE_DIR", tmp_path / "_sup")
+    launched = []
+    monkeypatch.setattr(sup, "spawn", lambda cmd, log, cwd, detached=False: launched.append(cmd))
+    sup.write_state("busy", name="busy", cmd=["x"], status="running", supervisor_pid=os.getpid(), last_check=time.time())
+    sup.queue_add("next1", ["echo", "1"], None, 30, 60, 5, tmp_path)
+    sup.queue_add("next2", ["echo", "2"], None, 30, 60, 5, tmp_path)
+    assert sup.start_next() is None and not launched  # something is running
+    sup.write_state("busy", status="finished")
+    assert sup.start_next() == "next1"
+    assert sup.read_state("next1")["status"] == "running"
+    assert len(list((tmp_path / "_sup" / "queue").glob("*.json"))) == 1
+    assert sup.start_next() is None  # next1 now counts as running
+    assert (tmp_path / "_sup" / "events.log").exists()

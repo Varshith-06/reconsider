@@ -16,6 +16,15 @@ Two layers:
                  Windows: scripts/install_guardian.ps1 (Task Scheduler)
                  Linux:   cron, or `while true; do python -m reconsider.supervise guardian; sleep 300; done`
 
+  queue        `python -m reconsider.supervise queue add --name NAME [--heartbeat F] -- CMD ...`
+               Jobs wait in runs/_supervisor/queue/ and start one at a time: the next
+               one starts as soon as the current job finishes or gives up (and the
+               guardian also starts one whenever nothing is running), so the GPU never
+               sits idle waiting for someone to notice.
+
+  notify       Every finish, give-up and restart is appended to runs/_supervisor/events.log
+               and shown as a Windows desktop notification.
+
 The jobs themselves must be resumable (the pipeline is), so a restart continues
 instead of starting over.
 """
@@ -125,6 +134,84 @@ def log_line(name: str, msg: str) -> None:
         f.write(f"[supervisor {time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
 
 
+
+
+
+def notify(title: str, body: str) -> None:
+    """events.log line plus a desktop notification (best effort, never raises)."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_DIR / "events.log", "a", encoding="utf-8") as f:
+        f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {title}: {body}\n")
+    if not IS_WIN or os.environ.get("RECONSIDER_NO_TOAST"):
+        return
+    esc = lambda t: t.replace("'", "''").replace("&", "and").replace("<", "(").replace(">", ")")  # noqa: E731
+    ps = (
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
+        "$x = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent("
+        "[Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
+        f"$t = $x.GetElementsByTagName('text'); $t[0].AppendChild($x.CreateTextNode('{esc(title)}')) > $null;"
+        f"$t[1].AppendChild($x.CreateTextNode('{esc(body)}')) > $null;"
+        "$app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';"
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show("
+        "[Windows.UI.Notifications.ToastNotification]::new($x))"
+    )
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, timeout=30,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def queue_add(name: str, cmd: list[str], heartbeat: str | None, stall_minutes: float, poll: float,
+              max_restarts: int, cwd: Path) -> Path:
+    (STATE_DIR / "queue").mkdir(parents=True, exist_ok=True)
+    n = len(list((STATE_DIR / "queue").glob("*.json")))
+    p = (STATE_DIR / "queue") / f"{time.strftime('%Y%m%d-%H%M%S')}-{n:03d}-{name}.json"
+    p.write_text(json.dumps({"name": name, "cmd": cmd, "heartbeat": heartbeat, "stall_minutes": stall_minutes,
+                             "poll": poll, "max_restarts": max_restarts, "cwd": str(cwd)}, indent=2))
+    return p
+
+
+def _running_jobs() -> list[str]:
+    out = []
+    for p in STATE_DIR.glob("*.json"):
+        st = json.loads(p.read_text())
+        if st.get("status") == "running":
+            out.append(st["name"])
+    return out
+
+
+def _launch_supervisor(name: str, cmd: list[str], heartbeat: str | None, stall_minutes: float, poll: float,
+                       max_restarts: int, cwd: Path, python: str | None = None) -> subprocess.Popen:
+    args = [python or sys.executable, "-m", "reconsider.supervise", "run", "--name", name, "--poll", str(poll),
+            "--stall-minutes", str(stall_minutes), "--max-restarts", str(max_restarts)]
+    if heartbeat:
+        args += ["--heartbeat", heartbeat]
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    return spawn(args + ["--", *cmd], STATE_DIR / f"{name}.supervisor.log", cwd, detached=True)
+
+
+def start_next(exclude: str | None = None) -> str | None:
+    """Start the oldest queued job if nothing else is running. Returns its name."""
+    if not (STATE_DIR / "queue").exists():
+        return None
+    if [j for j in _running_jobs() if j != exclude]:
+        return None
+    items = sorted((STATE_DIR / "queue").glob("*.json"))
+    if not items:
+        return None
+    q = items[0]
+    job = json.loads(q.read_text())
+    # mark it running before the supervisor starts, so a guardian tick in between doesn't start a second job
+    write_state(job["name"], name=job["name"], cmd=job["cmd"], cwd=job["cwd"], heartbeat=job.get("heartbeat"),
+                status="running", supervisor_pid=None, last_check=time.time(), queued_from=q.name)
+    _launch_supervisor(job["name"], job["cmd"], job.get("heartbeat"), job.get("stall_minutes", 30),
+                       job.get("poll", 60), job.get("max_restarts", 20), Path(job["cwd"]))
+    q.unlink()
+    notify("reconsider: job started", f"{job['name']} (from the queue)")
+    return job["name"]
+
+
 # ---------------------------------------------------------------------------
 # supervisor
 # ---------------------------------------------------------------------------
@@ -195,6 +282,8 @@ def supervise(name: str, cmd: list[str], heartbeat: str | None, stall_minutes: f
         if rc == 0:
             log_line(name, "job finished successfully")
             write_state(name, status="finished", child_pid=None, finished=time.time())
+            nxt = start_next(exclude=name)
+            notify("reconsider: job finished", name + (f"; started {nxt}" if nxt else "; queue empty"))
             return 0
         if rc == -999:
             # adopted child ended; we cannot see its exit code. Re-run the command: a resumable job that
@@ -203,10 +292,13 @@ def supervise(name: str, cmd: list[str], heartbeat: str | None, stall_minutes: f
         else:
             restarts += 1
             log_line(name, f"job exited with code {rc}; restart {restarts}/{max_restarts} in {backoff:.0f}s")
+            notify("reconsider: job crashed, restarting", f"{name}: exit {rc}, restart {restarts}/{max_restarts}")
         write_state(name, restarts=restarts, last_exit=rc, child_pid=None)
         if restarts > max_restarts:
             log_line(name, "too many restarts; giving up")
             write_state(name, status="gave_up")
+            nxt = start_next(exclude=name)
+            notify("reconsider: job GAVE UP", name + (f"; started {nxt}" if nxt else ""))
             return 1
         time.sleep(backoff if rc != -999 else 1)
         backoff = min(backoff * 2, 600)
@@ -229,14 +321,13 @@ def guardian() -> int:
             continue
         name = st["name"]
         log_line(name, "guardian: supervisor not running; relaunching it")
-        py = st.get("python") or sys.executable
-        cmd = [py, "-m", "reconsider.supervise", "run", "--name", name, "--poll", str(st.get("poll", 60)),
-               "--stall-minutes", str(st.get("stall_minutes", 30)), "--max-restarts", str(st.get("max_restarts", 20))]
-        if st.get("heartbeat"):
-            cmd += ["--heartbeat", st["heartbeat"]]
-        cmd += ["--", *st["cmd"]]
-        spawn(cmd, STATE_DIR / f"{name}.supervisor.log", Path(st.get("cwd", ROOT)), detached=True)
+        # a job just started from the queue gets a minute for its supervisor to write its pid
+        if st.get("supervisor_pid") is None and time.time() - st.get("last_check", 0) < 120:
+            continue
+        _launch_supervisor(name, st["cmd"], st.get("heartbeat"), st.get("stall_minutes", 30), st.get("poll", 60),
+                           st.get("max_restarts", 20), Path(st.get("cwd", ROOT)), st.get("python"))
         relaunched += 1
+    start_next()
     return relaunched
 
 
@@ -260,6 +351,9 @@ def status() -> None:
         print(f"{st['name']:30s} {st.get('status'):9s} restarts={st.get('restarts', 0):<3d} "
               f"supervisor_alive={pid_alive(st.get('supervisor_pid'))} child_alive={pid_alive(st.get('child_pid'))} "
               f"checked {age:.0f}s ago{hb_info}")
+    if (STATE_DIR / "queue").exists():
+        for q in sorted((STATE_DIR / "queue").glob("*.json")):
+            print(f"{json.loads(q.read_text())['name']:30s} queued")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -274,6 +368,13 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--backoff", type=float, default=30, help="seconds before the first restart (doubles, max 600)")
     r.add_argument("--detach", action="store_true", help="start the supervisor in the background and return")
     r.add_argument("command", nargs=argparse.REMAINDER)
+    q = sub.add_parser("queue", help="queue a job to start when nothing else is running")
+    q.add_argument("--name", required=True)
+    q.add_argument("--heartbeat")
+    q.add_argument("--stall-minutes", type=float, default=30)
+    q.add_argument("--poll", type=float, default=60)
+    q.add_argument("--max-restarts", type=int, default=20)
+    q.add_argument("command", nargs=argparse.REMAINDER)
     sub.add_parser("guardian", help="relaunch dead supervisors (run every few minutes)")
     sub.add_parser("status", help="show supervised jobs")
     a = ap.parse_args(argv)
@@ -285,17 +386,21 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "status":
         status()
         return 0
+    if a.cmd == "queue":
+        cmd = a.command[1:] if a.command and a.command[0] == "--" else a.command
+        if not cmd:
+            ap.error("give the command after --")
+        p = queue_add(a.name, cmd, a.heartbeat, a.stall_minutes, a.poll, a.max_restarts, Path.cwd())
+        print(f"queued {p.name}")
+        started = start_next()
+        if started:
+            print(f"nothing was running: started {started}")
+        return 0
     cmd = a.command[1:] if a.command and a.command[0] == "--" else a.command
     if not cmd:
         ap.error("give the command after --")
     if a.detach:
-        args = [sys.executable, "-m", "reconsider.supervise", "run", "--name", a.name, "--poll", str(a.poll),
-                "--stall-minutes", str(a.stall_minutes), "--max-restarts", str(a.max_restarts),
-                "--backoff", str(a.backoff)]
-        if a.heartbeat:
-            args += ["--heartbeat", a.heartbeat]
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        p = spawn(args + ["--", *cmd], STATE_DIR / f"{a.name}.supervisor.log", Path.cwd(), detached=True)
+        p = _launch_supervisor(a.name, cmd, a.heartbeat, a.stall_minutes, a.poll, a.max_restarts, Path.cwd())
         print(f"supervisor started (pid {p.pid}); state: {state_path(a.name)}")
         return 0
     return supervise(a.name, cmd, a.heartbeat, a.stall_minutes, a.poll, a.max_restarts, Path.cwd(), a.backoff)

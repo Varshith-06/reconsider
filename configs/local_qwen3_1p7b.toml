@@ -1,0 +1,31 @@
+# Local run on Qwen3-1.7B (8 GB GPU, transformers backend): 30 items, enough for G1 to give a
+# verdict on a small model while the Kaggle vLLM pilots are pending. Roughly 10-14 hours.
+
+[model]
+name = "Qwen/Qwen3-1.7B"
+format = "qwen3"
+backend = "hf"
+dtype = "bfloat16"
+batch_size = 4
+
+[sampling]
+temperature = 0.6
+top_p = 0.95
+top_k = 20
+
+[run]
+items = "data/items/f2_pilot.jsonl"
+out = "runs/local_qwen3_1p7b"
+limit_items = 30
+chunk_size = 8
+n_unconstrained = 4
+n_instructed_a = 2
+n_instructed_b = 2
+n_offered_b = 2
+max_tokens_solve = 4000
+depths = [0.3, 0.6]
+samples_per_condition = 2
+oracle_samples = 1
+max_tokens_after_cue = 1500
+probe = true
+score_workers = 4
