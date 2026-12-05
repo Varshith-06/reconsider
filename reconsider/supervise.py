@@ -176,7 +176,7 @@ def _running_jobs() -> list[str]:
     out = []
     for p in STATE_DIR.glob("*.json"):
         st = json.loads(p.read_text())
-        if st.get("status") == "running":
+        if st.get("status") == "running" and "name" in st:
             out.append(st["name"])
     return out
 
@@ -206,7 +206,7 @@ def start_next(exclude: str | None = None) -> str | None:
     write_state(job["name"], name=job["name"], cmd=job["cmd"], cwd=job["cwd"], heartbeat=job.get("heartbeat"),
                 status="running", supervisor_pid=None, last_check=time.time(), queued_from=q.name)
     _launch_supervisor(job["name"], job["cmd"], job.get("heartbeat"), job.get("stall_minutes", 30),
-                       job.get("poll", 60), job.get("max_restarts", 20), Path(job["cwd"]))
+                       job.get("poll", 60), job.get("max_restarts", 0), Path(job["cwd"]))
     q.unlink()
     notify("reconsider: job started", f"{job['name']} (from the queue)")
     return job["name"]
@@ -215,6 +215,29 @@ def start_next(exclude: str | None = None) -> str | None:
 # ---------------------------------------------------------------------------
 # supervisor
 # ---------------------------------------------------------------------------
+_guardian_rearmed = 0.0
+
+
+def _check_guardian(name: str, cwd: Path) -> None:
+    """The watchers watch each other: if the scheduled guardian hasn't run for 20 minutes, re-register it."""
+    global _guardian_rearmed
+    gpath = STATE_DIR / GUARDIAN_FILE
+    if not IS_WIN or not gpath.exists() or time.time() - _guardian_rearmed < 3600:
+        return
+    if time.time() - json.loads(gpath.read_text()).get("time", 0) < 4 * GUARDIAN_INTERVAL:
+        return
+    _guardian_rearmed = time.time()
+    script = ROOT / "scripts" / "install_guardian.ps1"
+    log_line(name, "guardian has not run for 20+ min; re-registering its scheduled task")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                           capture_output=True, text=True, timeout=120, creationflags=subprocess.CREATE_NO_WINDOW)
+        log_line(name, f"re-register: {(r.stdout or r.stderr).strip()[:200]}")
+        notify("reconsider: guardian re-registered", "its scheduled task had stopped running")
+    except Exception as e:  # noqa: BLE001
+        log_line(name, f"could not re-register the guardian: {e!r}")
+
+
 def supervise(name: str, cmd: list[str], heartbeat: str | None, stall_minutes: float, poll: float,
               max_restarts: int, cwd: Path, backoff: float = 30.0) -> int:
     st = read_state(name)
@@ -247,7 +270,7 @@ def supervise(name: str, cmd: list[str], heartbeat: str | None, stall_minutes: f
                 log_line(name, f"could not start the job: {e!r}")
                 restarts += 1
                 write_state(name, restarts=restarts, last_exit="spawn_failed", child_pid=None)
-                if restarts > max_restarts:
+                if 0 < max_restarts < restarts:
                     write_state(name, status="gave_up")
                     return 1
                 time.sleep(backoff)
@@ -261,6 +284,7 @@ def supervise(name: str, cmd: list[str], heartbeat: str | None, stall_minutes: f
                 log_line(name, "another supervisor took over this job; exiting")
                 return 0
             write_state(name, last_check=time.time())
+            _check_guardian(name, cwd)
             if child is not None:
                 rc = child.poll()
             else:
@@ -291,10 +315,10 @@ def supervise(name: str, cmd: list[str], heartbeat: str | None, stall_minutes: f
             log_line(name, "adopted child ended; re-running to confirm completion")
         else:
             restarts += 1
-            log_line(name, f"job exited with code {rc}; restart {restarts}/{max_restarts} in {backoff:.0f}s")
-            notify("reconsider: job crashed, restarting", f"{name}: exit {rc}, restart {restarts}/{max_restarts}")
+            log_line(name, f"job exited with code {rc}; restart {restarts}/{max_restarts or 'unlimited'} in {backoff:.0f}s")
+            notify("reconsider: job crashed, restarting", f"{name}: exit {rc}, restart #{restarts}")
         write_state(name, restarts=restarts, last_exit=rc, child_pid=None)
-        if restarts > max_restarts:
+        if 0 < max_restarts < restarts:
             log_line(name, "too many restarts; giving up")
             write_state(name, status="gave_up")
             nxt = start_next(exclude=name)
@@ -307,25 +331,52 @@ def supervise(name: str, cmd: list[str], heartbeat: str | None, stall_minutes: f
 # ---------------------------------------------------------------------------
 # guardian (watches the supervisors)
 # ---------------------------------------------------------------------------
+GUARDIAN_FILE = "guardian_heartbeat.json"
+GUARDIAN_INTERVAL = 300  # Task Scheduler runs the guardian every 5 minutes
+
+
 def guardian() -> int:
     if not STATE_DIR.exists():
         return 0
+    gpath = STATE_DIR / GUARDIAN_FILE
+    now = time.time()
+    last_run = json.loads(gpath.read_text()).get("time", 0) if gpath.exists() else 0
+    # a long gap since the last guardian run means the machine slept or was off: supervisors'
+    # timestamps are old for that reason, not because they hung, so don't judge them this tick
+    just_woke = now - last_run > 3 * GUARDIAN_INTERVAL
+    gpath.write_text(json.dumps({"time": now, "pid": os.getpid()}))
     relaunched = 0
     for p in STATE_DIR.glob("*.json"):
+        if p.name == GUARDIAN_FILE:
+            continue
         st = json.loads(p.read_text())
         if st.get("status") != "running":
             continue
-        # an alive supervisor is left alone even if its timestamp is old (e.g. the laptop slept);
-        # only a dead one is replaced, so two supervisors never run the same job
-        if pid_alive(st.get("supervisor_pid")):
-            continue
         name = st["name"]
-        log_line(name, "guardian: supervisor not running; relaunching it")
+        if pid_alive(st.get("supervisor_pid")):
+            stale_after = max(900, 10 * float(st.get("poll", 60)))
+            if just_woke or now - st.get("last_check", now) < stale_after:
+                continue
+            # alive but not polling: hung. Kill only the supervisor (not /T): the job keeps running
+            # and the new supervisor adopts it.
+            log_line(name, f"guardian: supervisor pid {st['supervisor_pid']} alive but silent for "
+                           f"{(now - st['last_check']) / 60:.0f} min; replacing it")
+            if IS_WIN:
+                subprocess.run(["taskkill", "/PID", str(st["supervisor_pid"]), "/F"], capture_output=True)
+            else:
+                try:
+                    os.kill(int(st["supervisor_pid"]), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            notify("reconsider: watcher hung, replaced", name)
+        else:
+            log_line(name, "guardian: supervisor not running; relaunching it")
+            notify("reconsider: watcher died, relaunched", name)
         # a job just started from the queue gets a minute for its supervisor to write its pid
         if st.get("supervisor_pid") is None and time.time() - st.get("last_check", 0) < 120:
             continue
         _launch_supervisor(name, st["cmd"], st.get("heartbeat"), st.get("stall_minutes", 30), st.get("poll", 60),
-                           st.get("max_restarts", 20), Path(st.get("cwd", ROOT)), st.get("python"))
+                           st.get("max_restarts", 0), Path(st.get("cwd", ROOT)), st.get("python"))
         relaunched += 1
     start_next()
     return relaunched
@@ -335,7 +386,12 @@ def status() -> None:
     if not STATE_DIR.exists():
         print("no supervised jobs")
         return
+    gp = STATE_DIR / GUARDIAN_FILE
+    if gp.exists():
+        print(f"{'(guardian)':30s} last ran {(time.time() - json.loads(gp.read_text())['time']) / 60:.0f} min ago")
     for p in sorted(STATE_DIR.glob("*.json")):
+        if p.name == GUARDIAN_FILE:
+            continue
         st = json.loads(p.read_text())
         age = time.time() - st.get("last_check", 0)
         hb = st.get("heartbeat")
@@ -364,7 +420,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--heartbeat", help="file the job rewrites as it progresses (stall detection)")
     r.add_argument("--stall-minutes", type=float, default=30)
     r.add_argument("--poll", type=float, default=60)
-    r.add_argument("--max-restarts", type=int, default=20)
+    r.add_argument("--max-restarts", type=int, default=0, help="0 = never give up")
     r.add_argument("--backoff", type=float, default=30, help="seconds before the first restart (doubles, max 600)")
     r.add_argument("--detach", action="store_true", help="start the supervisor in the background and return")
     r.add_argument("command", nargs=argparse.REMAINDER)
@@ -373,7 +429,7 @@ def main(argv: list[str] | None = None) -> int:
     q.add_argument("--heartbeat")
     q.add_argument("--stall-minutes", type=float, default=30)
     q.add_argument("--poll", type=float, default=60)
-    q.add_argument("--max-restarts", type=int, default=20)
+    q.add_argument("--max-restarts", type=int, default=0, help="0 = never give up")
     q.add_argument("command", nargs=argparse.REMAINDER)
     sub.add_parser("guardian", help="relaunch dead supervisors (run every few minutes)")
     sub.add_parser("status", help="show supervised jobs")

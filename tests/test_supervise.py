@@ -77,3 +77,17 @@ def test_queue_starts_next_job_only_when_idle(tmp_path, monkeypatch):
     assert len(list((tmp_path / "_sup" / "queue").glob("*.json"))) == 1
     assert sup.start_next() is None  # next1 now counts as running
     assert (tmp_path / "_sup" / "events.log").exists()
+
+
+def test_guardian_replaces_hung_supervisor_but_not_after_sleep(tmp_path, monkeypatch):
+    monkeypatch.setattr(sup, "STATE_DIR", tmp_path / "_sup")
+    launched, killed = [], []
+    monkeypatch.setattr(sup, "spawn", lambda cmd, log, cwd, detached=False: launched.append(cmd))
+    monkeypatch.setattr(sup.subprocess, "run", lambda args, **kw: killed.append(args))
+    # alive supervisor (this test process) whose last poll was 1 hour ago
+    sup.write_state("job", name="job", cmd=["x"], status="running", supervisor_pid=os.getpid(), poll=60,
+                    last_check=time.time() - 3600, cwd=str(tmp_path))
+    sup.guardian()  # first run ever: treated as just woken, so no judgement
+    assert not killed and not launched
+    sup.guardian()  # guardian ran moments ago, so the old timestamp means a hang
+    assert killed and launched
